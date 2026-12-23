@@ -869,6 +869,47 @@ class LibraryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.describe(self.cia("00040138"))
 
+    def test_cia_with_helper(self):
+        path=self.cia(flag=1)
+        def stub(code=0,status=0,needed=64,free=500):
+            m.INSTALLER.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = inspect ]; then\n'
+                f'echo \'{{"status":{status},"title_id":"0004000000123400","kind":"game",'
+                f'"version":32,"bytes":64,"needed":{needed},"free":{free}}}\'\n'
+                f'exit {code}\n'
+                'fi\n'
+                'if [ "$1" = install ]; then exit 0; fi\n'
+                'exit 2\n')
+            m.INSTALLER.chmod(0o755)
+        stub()
+        m.describe(path)
+        self.assertIn(" ready ", self.text.getvalue())
+        m.describe(path,True,self.title+"-32-64")
+        self.assertEqual(self.text.getvalue().splitlines()[-1],"installed")
+        # Missing keys reported by the core keep the review gated.
+        for code,reason in ((5,"encrypted_tmd"),(6,"encrypted_ncch")):
+            stub(code,code)
+            start=len(self.text.getvalue())
+            m.describe(path)
+            self.assertIn(f" {reason} ",self.text.getvalue()[start:])
+            with self.assertRaisesRegex(ValueError,f"^{reason}$"):
+                m.describe(path,True,self.title+"-32-64")
+        # An encrypted package is still inspected when free space looks low, so missing
+        # keys are reported before a space refusal.
+        stub(5,5)
+        start=len(self.text.getvalue())
+        with patch.object(m.shutil,"disk_usage") as usage:
+            usage.return_value.free=0
+            m.describe(path)
+        self.assertIn(" encrypted_tmd ",self.text.getvalue()[start:])
+        # Plain packages keep the existing space check.
+        start=len(self.text.getvalue())
+        with patch.object(m.shutil,"disk_usage") as usage:
+            usage.return_value.free=0
+            m.describe(self.cia())
+        self.assertIn(" space ",self.text.getvalue()[start:])
+
     def test_installed_titles(self):
         def tmd(tid,version,folder="content",name="00000000.tmd"):
             data = bytearray(0x140+0x9c4+48)

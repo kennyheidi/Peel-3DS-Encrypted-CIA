@@ -70,7 +70,7 @@ Peel has been tested on **RG DS Plus**. **RG DS** support is experimental. Only 
 
 1. Download the BananaOS AArch64 ZIP from [Releases](https://github.com/ievy3/Peel-3DS/releases/tag/v0.3.1). Power off the handheld, remove the first SD card and back up any `peel/` and `3ds-dev/` folders.
 2. Extract the ZIP to the **root of the first card’s data partition**. Merge `store/` with the existing folder, replacing only Peel files. Check for `store/tiles/Peel 3DS.sh`.
-3. Put your own decrypted games or homebrew in `roms/3ds/` on either card. The ZIP includes no games or console keys.
+3. Put your own decrypted games or homebrew in `roms/3ds/` on either card. The ZIP includes no games or console keys. Encrypted `.cia` packages can be installed when you supply your own keys at runtime (see [CIA installation](docs/guide.md#cia)).
 4. Reinsert the card, power on and open [**Apps → Peel**](assets/screenshots/bananaos-apps.png). Press **A** to play or choose **Homebrew → Display & input test** if the library is empty.
 
 In 0.3.1, **Apps → Peel 3DS** becomes **Apps → Peel** after the first launch and a launcher refresh. Custom names are preserved.

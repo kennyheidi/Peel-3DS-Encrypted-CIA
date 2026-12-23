@@ -41,7 +41,7 @@ void installList(const Labels& words,const Catalog& m) {
             textAt(0,labels[r],40,176+r*53,17,muted,246);
             textAt(0,detail[r],285,176+r*53,18,paper,313,2);
         }
-        textAt(0,tr({"Only your own dumps. Encrypted files cannot be installed.","직접 덤프한 파일만 지원하며, 암호화된 파일은 설치되지 않습니다.","仅支持自行导出的文件，无法安装加密文件。","僅支援自行匯出的檔案，無法安裝加密檔案。"}),18,399,16,gold,604,1);
+        textAt(0,tr({"Only your own dumps. Encrypted CIA needs keys in Azahar/sysdata.","직접 덤프한 파일만 지원합니다. 암호화된 CIA는 Azahar/sysdata의 키가 필요합니다.","仅支持自行导出的文件。加密 CIA 需要 Azahar/sysdata 中的密钥。","僅支援自行匯出的檔案。加密 CIA 需要 Azahar/sysdata 中的金鑰。"}),18,399,16,gold,604,1);
         if(p.encrypted) textAt(0,ciaEncryptionHint(words,"encrypted_tmd"),18,435,16,muted,604,1);
         else textAt(0,tr({"Original files stay here. Installed games appear in the All tab.","원본은 여기에 남고 설치한 본편은 전체 탭에 표시됩니다.","保留原文件，安装后本体显示在「全部」中。","保留原檔案，安裝後本體顯示在「全部」中。"}),18,435,16,muted,604,1);
     }

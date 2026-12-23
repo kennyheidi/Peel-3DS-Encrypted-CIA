@@ -182,7 +182,7 @@ def package(src, dest, rebuilt=False):
                                "driver": "Included for one BananaOS kernel. The driver of an installed EasyPSP is used when only that one matches.",
                                "fallback": "opengl"}
     manifest["bundled_http_credentials"] = False
-    manifest["distribution_changes"] = "No ClCertA fallback. Mandatory CIA content hashes. DLC requires a matching ticket."
+    manifest["distribution_changes"] = "No ClCertA fallback. Mandatory CIA content hashes. DLC requires a matching ticket. No bundled keys; encrypted CIA needs the user's runtime keys."
     set_core_layout(manifest, files)
     manifest["auto_scale"] = {"maximum": "peel_resolution", "minimum": 0.75, "step": 0.25,
                               "top_minimum_default": 1.0, "opengl_bottom_minimum_default": 0.75}
@@ -202,7 +202,7 @@ def package(src, dest, rebuilt=False):
     manifest["performance_learning"] = {"record_bytes":128,"max_combinations_per_game":32,
                                         "max_bytes":9998336,"min_seconds":60,"auto_apply":False}
     manifest["opendsp"] = {"version":"1.3.1", "install":"optional"}
-    manifest["cia"] = {"helper":"peel-cia", "encrypted":False, "verify_content_hashes":True, "dlc_requires_matching_ticket":True}
+    manifest["cia"] = {"helper":"peel-cia", "encrypted":True, "verify_content_hashes":True, "dlc_requires_matching_ticket":True}
     manifest["save_states"]["undo_before_manual_load"] = True
     manifest["local_wireless"] = {"automatic_join": False, "disable_on_restart": True,
                                   "frontend_load_guard": True, "port": 24872}

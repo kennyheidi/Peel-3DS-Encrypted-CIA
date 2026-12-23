@@ -99,11 +99,21 @@ The QR encoder is Project Nayuki's QR Code generator library 1.8.0 (MIT, license
 
 ## CIA integration
 
-If the installer reports encryption, the message identifies which check blocked installation. **TMD** means the CIA metadata marks an included item as encrypted. **NCCH** means a header inside the package indicates encryption. The list checks the metadata first. Open **Review** to check the internal headers as well. Either flag blocks installation even if another tool reports the file as decrypted.
+If the installer reports encryption, the message identifies which check blocked installation. **TMD** means the CIA metadata marks an included item as title-key encrypted. **NCCH** means a header inside the package indicates NCCH encryption. The list checks the metadata first. Open **Review** to check the internal headers as well. Encrypted packages can be installed when the required keys are supplied at runtime; without them the matching key message stays and installation is blocked. Keys are never bundled or copied into installed titles.
 
-Only your own dumps are supported. Encrypted files cannot be installed. Use the **Install** tab on the game list or **X → Manage → CIA installer**. The library reads .cia packages in roms/3ds on either card. Only the installer lists the original packages. Game, update and DLC labels come from the package metadata. The review checks the package against the currently installed version. A matching version does not establish that all optional DLC was installed. Press A for a review of the title, content type, version, size and available space. A package is never passed directly to the emulator. Encrypted, invalid and unsupported packages are blocked. Confirm only packages you are authorized to use. Updates and DLC can make earlier save states incompatible. Make an in-game save and a backup first.
+Only your own dumps are supported. Encrypted CIA needs the user's own keys in `<save>/Azahar/sysdata/keys.txt`; without them it cannot be installed. Use the **Install** tab on the game list or **X → Manage → CIA installer**. The library reads .cia packages in roms/3ds on either card. Only the installer lists the original packages. Game, update and DLC labels come from the package metadata. The review checks the package against the currently installed version. A matching version does not establish that all optional DLC was installed. Press A for a review of the title, content type, version, size and available space. A package is never passed directly to the emulator. Missing keys, invalid and unsupported packages are blocked. Confirm only packages you are authorized to use. Updates and DLC can make earlier save states incompatible. Make an in-game save and a backup first.
 
-The bundled `runtime/peel-cia` helper checks content hashes during installation. Unsupported encryption, a mismatched hash or a missing or mismatched DLC ticket stops installation. Peel cannot tell who created a dump. These checks do not prove ownership or authenticate the publisher. The original file stays on the card. After success the library rescans installed base games. Updates and DLC have no launch entry. See the [installer API](r25.2/API.md).
+The bundled `runtime/peel-cia` helper checks content hashes during installation and decodes encrypted content only with the user's runtime keys. Missing keys, a mismatched hash or a missing or mismatched DLC ticket stops installation. Peel cannot tell who created a dump. These checks do not prove ownership or authenticate the publisher. The original file stays on the card. After success the library rescans installed base games. Updates and DLC have no launch entry. See the [installer API](r25.2/API.md).
+
+### Runtime keys for encrypted CIA
+
+Peel includes no console or ticket keys. Put your own keys in `<save>/Azahar/sysdata/keys.txt` (for example `/data/peel/save/Azahar/sysdata/keys.txt`, or the same path under `/data/3ds-dev/save`). Use Azahar's `keys.txt` format with an `:AES` section. The entries needed depend on the package:
+
+- Title-key encryption (status 5): `slot0x3DKeyX`, the ticket's `common0`–`common5` entry, and `generatorConstant`.
+- NCCH encryption (status 6): `generatorConstant`, `slot0x2CKeyX` for the primary key, and the secondary slot's key: `slot0x2CKeyX` for slot 0, `slot0x25KeyX` for slot 1, `slot0x18KeyX` for slot 10, or `slot0x1BKeyX` for slot 11.
+- Seed-encrypted NCCH also needs `/Azahar/sysdata/seeddb.bin` containing that title's seed. Fixed-key NCCH content needs no user keys. Personalized (console-specific) tickets are not supported.
+
+Keys are read from user storage at inspect/install time; no key file is written by Peel and keys are not copied into installed titles. Without the needed entries, inspect/review stays blocked and install fails with 5 or 6 before writing. With them, encrypted contents are decrypted while staging and verified against the existing TMD hash check.
 
 ## Tests
 

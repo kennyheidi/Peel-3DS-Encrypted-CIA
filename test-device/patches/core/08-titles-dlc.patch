@@ -44,14 +44,15 @@ diff --git a/src/citra_libretro/peel_titles.inc b/src/citra_libretro/peel_titles
 new file mode 100644
 --- /dev/null
 +++ b/src/citra_libretro/peel_titles.inc
-@@ -0,0 +1,1244 @@
+@@ -0,0 +1,1776 @@
 +// Copyright 2026 Peel 3DS contributors, based on Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
 +
 +// Included at the end of citra_libretro.cpp. Installed titles without a running game, see
 +// peel_api.h. Service::AM::CIAFile is not used: it deletes the installed version when an
-+// install fails. Nothing here decrypts or asks for a key.
++// install fails. Encrypted contents are decoded here only with keys the user supplies at
++// runtime in Azahar/sysdata/keys.txt (and an optional seeddb.bin); no keys are built in.
 +//
 +// On the card, beside the save data in data/ which is never touched:
 +//   sdmc/peel-stage/<tid>/content       an install in the making, deleted at the next open
@@ -73,6 +74,9 @@ new file mode 100644
 +#include <sys/stat.h>
 +#include <sys/statvfs.h>
 +#include <unistd.h>
++#include <array>
++#include <cryptopp/aes.h>
++#include <cryptopp/modes.h>
 +#include <cryptopp/sha.h>
 +#include "citra_libretro/peel_api.h"
 +#include "common/alignment.h"
@@ -82,6 +86,7 @@ new file mode 100644
 +#include "core/file_sys/ticket.h"
 +#include "core/file_sys/title_metadata.h"
 +#include "core/hle/service/am/am.h"
++#include "core/hw/aes/key.h"
 +#include "core/loader/smdh.h"
 +
 +namespace PeelTitles {
@@ -152,9 +157,35 @@ new file mode 100644
 +    }
 +};
 +
++using Block = std::array<u8, 16>;
++
++constexpr u64 NCCH_UNIT = 0x200;
++constexpr u64 MAX_SEEDDB = 64 << 20;
++
++struct NcchRegion {
++    enum class Ctr { Exheader, Exefs, Romfs } ctr;
++    u64 offset{};
++    u64 size{};
++    u64 stream_base{};
++    bool primary{};
++};
++
++struct NcchPlan {
++    NCCH_Header header{};
++    ExeFs_Header exefs{};
++    bool encrypted = false;
++    bool title_encrypted = false;
++    bool has_exefs = false;
++    Block title_key{}, title_iv{};
++    Block primary{}, secondary{};
++    Block exheader_ctr{}, exefs_ctr{}, romfs_ctr{};
++    std::vector<NcchRegion> regions;
++};
++
 +struct Content {
 +    std::size_t chunk;
 +    u64 offset;
++    NcchPlan plan;
 +};
 +
 +struct Cia {
@@ -162,6 +193,7 @@ new file mode 100644
 +    Tmd tmd;
 +    std::vector<u8> tmd_raw, ticket_raw; // ticket_raw is empty if the ticket is unusable
 +    std::vector<Content> contents;
++    std::optional<Block> title_key;
 +    u64 bytes{};
 +};
 +
@@ -353,6 +385,421 @@ new file mode 100644
 +    return value;
 +}
 +
++// ---- Encryption keys and NCCH decryption ----
++
++static bool KeysFileExists() {
++    const std::string path = FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) + "keys.txt";
++    struct stat st;
++    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
++}
++
++/// Whether keys.txt carries a usable generatorConstant, read without creating anything.
++/// Without it Azahar derives normal keys with an all-zero constant, which cannot decrypt NCCH.
++static bool KeysFileHasGenerator() {
++    const auto data = ReadFile(
++        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) + "keys.txt", 1 << 20);
++    bool in_aes = false;
++    std::size_t start = 0;
++    while (start < data.size()) {
++        std::size_t end = start;
++        while (end < data.size() && data[end] != '\n') {
++            end++;
++        }
++        std::string_view line{reinterpret_cast<const char*>(data.data() + start), end - start};
++        if (line.ends_with('\r')) {
++            line.remove_suffix(1);
++        }
++        start = end + 1;
++        if (line.empty() || line.starts_with('#')) {
++            continue;
++        }
++        if (line.starts_with(':')) {
++            in_aes = line == ":AES";
++            continue;
++        }
++        if (!in_aes) {
++            continue;
++        }
++        const auto equals = line.find('=');
++        if (equals == std::string_view::npos ||
++            line.substr(0, equals) != "generatorConstant") {
++            continue;
++        }
++        std::string_view hex = line.substr(equals + 1);
++        if (hex.size() < 32) {
++            return false;
++        }
++        for (std::size_t i = 0; i < 32; i++) {
++            const char c = hex[i];
++            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
++                  (c >= 'A' && c <= 'F'))) {
++                return false;
++            }
++        }
++        return true;
++    }
++    return false;
++}
++
++static u32 Le32(const u8* p) {
++    return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 |
++           static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24;
++}
++
++static u64 Le64(const u8* p) {
++    return static_cast<u64>(Le32(p)) | static_cast<u64>(Le32(p + 4)) << 32;
++}
++
++static void PutBe32(u8* out, u32 value) {
++    out[0] = static_cast<u8>(value >> 24);
++    out[1] = static_cast<u8>(value >> 16);
++    out[2] = static_cast<u8>(value >> 8);
++    out[3] = static_cast<u8>(value);
++}
++
++/// The same CTR title metadata uses for the title-key CBC stream
++static Block ContentCtr(const Tmd& tmd, std::size_t chunk) {
++    Block ctr{};
++    const u16 index = static_cast<u16>(tmd.chunks[chunk].index);
++    ctr[0] = static_cast<u8>(index >> 8);
++    ctr[1] = static_cast<u8>(index);
++    return ctr;
++}
++
++/// The seed for a title from seeddb.bin, read without creating the file or its directory
++static std::optional<Block> FindSeed(u64 title_id) {
++    const auto data = ReadFile(
++        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) + "seeddb.bin", MAX_SEEDDB);
++    if (data.size() < 16) {
++        return std::nullopt;
++    }
++    const u32 count = Le32(data.data());
++    const u64 available = (data.size() - 16) / 32;
++    if (count > available) {
++        return std::nullopt;
++    }
++    for (u32 i = 0; i < count; i++) {
++        const u8* const record = data.data() + 16 + static_cast<std::size_t>(i) * 32;
++        if (Le64(record) == title_id) {
++            Block seed;
++            std::memcpy(seed.data(), record + 8, seed.size());
++            return seed;
++        }
++    }
++    return std::nullopt;
++}
++
++static std::optional<Block> ReadTitleKey(const Cia& cia) {
++    if (cia.ticket_raw.empty() || !KeysFileExists()) {
++        return std::nullopt;
++    }
++    FileSys::Ticket ticket;
++    if (ticket.Load(std::span<const u8>{cia.ticket_raw}) != Loader::ResultStatus::Success ||
++        ticket.GetTitleID() != cia.tmd.title_id) {
++        return std::nullopt;
++    }
++    try {
++        const auto key = ticket.GetTitleKey();
++        if (key) {
++            return *key;
++        }
++    } catch (const std::exception&) {
++        // (A missing common key slot makes SelectCommonKeyIndex throw)
++    } catch (...) {
++    }
++    return std::nullopt;
++}
++
++static void DeriveNcchKeys(const NCCH_Header& ncch, NcchPlan& plan) {
++    if (ncch.fixed_key) {
++        plan.primary.fill(0);
++        plan.secondary.fill(0);
++        return;
++    }
++    if (!KeysFileExists() || !KeysFileHasGenerator()) {
++        Throw(PEEL_ENCRYPTED_NCCH);
++    }
++    HW::AES::InitKeys();
++    Block key_y_primary{}, key_y_secondary{};
++    std::memcpy(key_y_primary.data(), ncch.signature, key_y_primary.size());
++    if (!ncch.seed_crypto) {
++        key_y_secondary = key_y_primary;
++    } else {
++        const auto seed = FindSeed(static_cast<u64>(ncch.program_id));
++        if (!seed) {
++            Throw(PEEL_ENCRYPTED_NCCH);
++        }
++        std::array<u8, 32> input;
++        std::memcpy(input.data(), key_y_primary.data(), key_y_primary.size());
++        std::memcpy(input.data() + key_y_primary.size(), seed->data(), seed->size());
++        Digest digest;
++        CryptoPP::SHA256 sha;
++        sha.CalculateDigest(digest.data(), input.data(), input.size());
++        std::memcpy(key_y_secondary.data(), digest.data(), key_y_secondary.size());
++    }
++    using namespace HW::AES;
++    SetKeyY(KeySlotID::NCCHSecure1, key_y_primary);
++    if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure1)) {
++        Throw(PEEL_ENCRYPTED_NCCH);
++    }
++    plan.primary = GetNormalKey(KeySlotID::NCCHSecure1);
++    std::size_t slot;
++    switch (static_cast<u8>(ncch.secondary_key_slot)) {
++    case 0:
++        slot = KeySlotID::NCCHSecure1;
++        break;
++    case 1:
++        slot = KeySlotID::NCCHSecure2;
++        break;
++    case 10:
++        slot = KeySlotID::NCCHSecure3;
++        break;
++    case 11:
++        slot = KeySlotID::NCCHSecure4;
++        break;
++    default:
++        Throw(PEEL_UNSUPPORTED);
++    }
++    SetKeyY(slot, key_y_secondary);
++    if (!IsNormalKeyAvailable(slot)) {
++        Throw(PEEL_ENCRYPTED_NCCH);
++    }
++    plan.secondary = GetNormalKey(slot);
++}
++
++static void BuildNcchCtrs(const NCCH_Header& ncch, NcchPlan& plan) {
++    const u16 version = static_cast<u16>(ncch.version);
++    if (version == 0 || version == 2) {
++        Block base{};
++        for (std::size_t i = 0; i < 8; i++) {
++            base[i] = ncch.partition_id[7 - i];
++        }
++        plan.exheader_ctr = base;
++        plan.exefs_ctr = base;
++        plan.romfs_ctr = base;
++        plan.exheader_ctr[8] = 1;
++        plan.exefs_ctr[8] = 2;
++        plan.romfs_ctr[8] = 3;
++    } else if (version == 1) {
++        std::memcpy(plan.exheader_ctr.data(), ncch.partition_id, 8);
++        plan.exefs_ctr = plan.exheader_ctr;
++        plan.romfs_ctr = plan.exheader_ctr;
++        const u32 exefs =
++            static_cast<u32>(static_cast<u64>(static_cast<u32>(ncch.exefs_offset)) * NCCH_UNIT);
++        const u32 romfs =
++            static_cast<u32>(static_cast<u64>(static_cast<u32>(ncch.romfs_offset)) * NCCH_UNIT);
++        PutBe32(plan.exheader_ctr.data() + 12, static_cast<u32>(NCCH_UNIT));
++        PutBe32(plan.exefs_ctr.data() + 12, exefs);
++        PutBe32(plan.romfs_ctr.data() + 12, romfs);
++    } else {
++        Throw(PEEL_UNSUPPORTED);
++    }
++}
++
++static void AddNcchRegion(NcchPlan& plan, u64 content_size, u64 offset, u64 size,
++                          u64 stream_base, bool primary, NcchRegion::Ctr ctr) {
++    if (size == 0) {
++        return;
++    }
++    if (offset > content_size || size > content_size - offset || stream_base > offset) {
++        Throw(PEEL_UNSUPPORTED);
++    }
++    plan.regions.push_back({ctr, offset, size, stream_base, primary});
++}
++
++/// Reads bytes from a content, undoing title-key CBC encryption if the TMD says it is encrypted.
++/// `offset` and `size` are relative to the content; the result is still NCCH-encrypted if it is.
++static std::size_t ReadContent(int fd, u64 base, u64 content_size, bool title_encrypted,
++                               const Block* title_key, const Block& title_iv, u64 offset,
++                               u8* out, std::size_t size) {
++    if (offset >= content_size || size == 0) {
++        return 0;
++    }
++    if (static_cast<u64>(size) > content_size - offset) {
++        size = static_cast<std::size_t>(content_size - offset);
++    }
++    if (!title_encrypted) {
++        return ReadAt(fd, out, size, base + offset);
++    }
++    if (!title_key) {
++        Throw(PEEL_ENCRYPTED_TITLE_KEY);
++    }
++    const u64 block_start = offset - offset % 16;
++    const std::size_t skip = static_cast<std::size_t>(offset - block_start);
++    const std::size_t span = Common::AlignUp<std::size_t>(skip + size, 16);
++    Block iv = title_iv;
++    if (block_start != 0 &&
++        ReadAt(fd, iv.data(), iv.size(), base + block_start - iv.size()) != iv.size()) {
++        Throw(PEEL_TRUNCATED);
++    }
++    std::vector<u8> cipher(span);
++    if (ReadAt(fd, cipher.data(), span, base + block_start) != span) {
++        Throw(PEEL_TRUNCATED);
++    }
++    CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption dec(title_key->data(), title_key->size(),
++                                                     iv.data());
++    dec.ProcessData(cipher.data(), cipher.data(), span);
++    std::memcpy(out, cipher.data() + skip, size);
++    return size;
++}
++
++static NcchPlan BuildNcchPlan(int fd, u64 base, u64 content_size, bool title_encrypted,
++                              const Block* title_key, const Block& title_iv) {
++    NcchPlan plan;
++    plan.title_encrypted = title_encrypted;
++    if (title_encrypted) {
++        if (!title_key) {
++            Throw(PEEL_ENCRYPTED_TITLE_KEY);
++        }
++        plan.title_key = *title_key;
++        plan.title_iv = title_iv;
++    }
++    if (content_size < sizeof(NCCH_Header) ||
++        ReadContent(fd, base, content_size, title_encrypted, title_key, title_iv, 0,
++                    reinterpret_cast<u8*>(&plan.header), sizeof(plan.header)) !=
++            sizeof(plan.header)) {
++        Throw(PEEL_TRUNCATED);
++    }
++    if (plan.header.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H')) {
++        // A title key that decoded the header to something else is not usable.
++        Throw(title_encrypted ? PEEL_ENCRYPTED_TITLE_KEY : PEEL_UNSUPPORTED);
++    }
++    plan.encrypted = !plan.header.no_crypto;
++    if (!plan.encrypted && !title_encrypted) {
++        return plan;
++    }
++    if (plan.encrypted) {
++        const u16 version = static_cast<u16>(plan.header.version);
++        if (version != 0 && version != 1 && version != 2) {
++            Throw(PEEL_UNSUPPORTED);
++        }
++        const u8 slot = static_cast<u8>(plan.header.secondary_key_slot);
++        if (slot != 0 && slot != 1 && slot != 10 && slot != 11) {
++            Throw(PEEL_UNSUPPORTED);
++        }
++    }
++
++    // Structural bounds are checked before keys, so malformed packages stay unsupported.
++    const u64 exefs_base =
++        static_cast<u64>(static_cast<u32>(plan.header.exefs_offset)) * NCCH_UNIT;
++    const u64 exefs_bytes =
++        static_cast<u64>(static_cast<u32>(plan.header.exefs_size)) * NCCH_UNIT;
++    const u64 romfs_base =
++        static_cast<u64>(static_cast<u32>(plan.header.romfs_offset)) * NCCH_UNIT;
++    const u64 romfs_bytes =
++        static_cast<u64>(static_cast<u32>(plan.header.romfs_size)) * NCCH_UNIT;
++    if (plan.header.extended_header_size != 0 &&
++        sizeof(NCCH_Header) + sizeof(ExHeader_Header) > content_size) {
++        Throw(PEEL_UNSUPPORTED);
++    }
++    if (plan.header.exefs_size != 0 &&
++        (exefs_base < sizeof(NCCH_Header) || exefs_base > content_size ||
++         exefs_bytes < sizeof(ExeFs_Header) || exefs_bytes > content_size - exefs_base)) {
++        Throw(PEEL_UNSUPPORTED);
++    }
++    if (plan.encrypted && plan.header.romfs_size != 0 &&
++        (romfs_base < sizeof(NCCH_Header) || romfs_base > content_size ||
++         romfs_bytes > content_size - romfs_base)) {
++        Throw(PEEL_UNSUPPORTED);
++    }
++
++    if (plan.encrypted) {
++        DeriveNcchKeys(plan.header, plan);
++        BuildNcchCtrs(plan.header, plan);
++        if (plan.header.extended_header_size != 0) {
++            AddNcchRegion(plan, content_size, sizeof(NCCH_Header), sizeof(ExHeader_Header),
++                          sizeof(NCCH_Header), true, NcchRegion::Ctr::Exheader);
++        }
++        if (plan.header.exefs_size != 0) {
++            AddNcchRegion(plan, content_size, exefs_base, sizeof(ExeFs_Header), exefs_base, true,
++                          NcchRegion::Ctr::Exefs);
++        }
++        if (plan.header.romfs_size != 0) {
++            AddNcchRegion(plan, content_size, romfs_base, romfs_bytes, romfs_base, false,
++                          NcchRegion::Ctr::Romfs);
++        }
++    }
++
++    if (plan.header.exefs_size != 0) {
++        std::array<u8, sizeof(ExeFs_Header)> raw{}, plain{};
++        if (ReadContent(fd, base, content_size, title_encrypted, title_key, title_iv,
++                        exefs_base, raw.data(), raw.size()) != raw.size()) {
++            Throw(PEEL_TRUNCATED);
++        }
++        if (plan.encrypted) {
++            CryptoPP::CTR_Mode<CryptoPP::AES>::Decryption dec(
++                plan.primary.data(), plan.primary.size(), plan.exefs_ctr.data());
++            dec.ProcessData(plain.data(), raw.data(), plain.size());
++        } else {
++            plain = raw;
++        }
++        std::memcpy(&plan.exefs, plain.data(), plain.size());
++        plan.has_exefs = true;
++        for (const auto& section : plan.exefs.section) {
++            if (section.size == 0) {
++                continue;
++            }
++            const u64 section_size = Common::AlignUp<u64>(static_cast<u64>(section.size), NCCH_UNIT);
++            const u64 relative = static_cast<u64>(sizeof(ExeFs_Header)) +
++                                 static_cast<u64>(static_cast<u32>(section.offset));
++            if (relative > content_size - exefs_base ||
++                section_size > content_size - exefs_base - relative) {
++                Throw(PEEL_UNSUPPORTED);
++            }
++            if (!plan.encrypted) {
++                continue;
++            }
++            const bool primary = std::memcmp(section.name, "icon", 4) == 0 ||
++                                 std::memcmp(section.name, "banner", 6) == 0;
++            AddNcchRegion(plan, content_size, exefs_base + relative, section_size, exefs_base,
++                          primary, NcchRegion::Ctr::Exefs);
++        }
++    }
++    if (plan.encrypted) {
++        std::sort(plan.regions.begin(), plan.regions.end(),
++                  [](const NcchRegion& a, const NcchRegion& b) { return a.offset < b.offset; });
++        for (std::size_t i = 1; i < plan.regions.size(); i++) {
++            const NcchRegion& previous = plan.regions[i - 1];
++            if (plan.regions[i].offset < previous.offset + previous.size) {
++                Throw(PEEL_UNSUPPORTED);
++            }
++        }
++    }
++    return plan;
++}
++
++static void DecryptNcchRange(const NcchPlan& plan, u64 position, u8* data, std::size_t size) {
++    if (!plan.encrypted || size == 0) {
++        return;
++    }
++    const u64 end = position + size;
++    for (const NcchRegion& region : plan.regions) {
++        if (region.offset + region.size <= position) {
++            continue;
++        }
++        if (region.offset >= end) {
++            break;
++        }
++        const u64 from = std::max(position, region.offset);
++        const u64 to = std::min(end, region.offset + region.size);
++        if (to <= from) {
++            continue;
++        }
++        const Block& key = region.primary ? plan.primary : plan.secondary;
++        const Block& ctr = region.ctr == NcchRegion::Ctr::Exheader ? plan.exheader_ctr
++                            : region.ctr == NcchRegion::Ctr::Exefs ? plan.exefs_ctr
++                                                                   : plan.romfs_ctr;
++        CryptoPP::CTR_Mode<CryptoPP::AES>::Decryption dec(key.data(), key.size(), ctr.data());
++        const u64 stream_position = from - region.stream_base;
++        if (stream_position != 0) {
++            dec.Seek(stream_position);
++        }
++        const std::size_t offset = static_cast<std::size_t>(from - position);
++        const std::size_t length = static_cast<std::size_t>(to - from);
++        dec.ProcessData(data + offset, data + offset, length);
++    }
++}
++
 +// ---- Reading titles ----
 +
 +static std::optional<Tmd> ParseTmd(std::span<const u8> raw) {
@@ -421,7 +868,46 @@ new file mode 100644
 +}
 +
 +/// The icon (names, regions) of the NCCH at `base`, which has `size` bytes
-+static std::unique_ptr<Loader::SMDH> ReadIcon(int fd, u64 base, u64 size, NCCH_Header& ncch) {
++static std::unique_ptr<Loader::SMDH> ReadIcon(int fd, u64 base, u64 size, NCCH_Header& ncch,
++                                              const NcchPlan* plan = nullptr) {
++    if (plan && (plan->encrypted || plan->title_encrypted)) {
++        ncch = plan->header;
++        if (!plan->has_exefs) {
++            return {};
++        }
++        const u64 exefs = u64{ncch.exefs_offset} * NCCH_UNIT;
++        for (const auto& section : plan->exefs.section) {
++            if (std::memcmp(section.name, "icon", 4) != 0 ||
++                section.size < sizeof(Loader::SMDH)) {
++                continue;
++            }
++            const u64 offset = exefs + sizeof(ExeFs_Header) + section.offset;
++            if (offset > size || sizeof(Loader::SMDH) > size - offset) {
++                continue;
++            }
++            std::array<u8, sizeof(Loader::SMDH)> raw{};
++            if (ReadContent(fd, base, size, plan->title_encrypted, &plan->title_key,
++                            plan->title_iv, offset, raw.data(), raw.size()) != raw.size()) {
++                return {};
++            }
++            auto smdh = std::make_unique<Loader::SMDH>();
++            if (plan->encrypted) {
++                CryptoPP::CTR_Mode<CryptoPP::AES>::Decryption dec(
++                    plan->primary.data(), plan->primary.size(), plan->exefs_ctr.data());
++                const u64 stream_position = offset - exefs;
++                if (stream_position != 0) {
++                    dec.Seek(stream_position);
++                }
++                dec.ProcessData(reinterpret_cast<u8*>(smdh.get()), raw.data(), raw.size());
++            } else {
++                std::memcpy(smdh.get(), raw.data(), raw.size());
++            }
++            if (smdh->magic == FileUtil::MakeMagic('S', 'M', 'D', 'H')) {
++                return smdh;
++            }
++        }
++        return {};
++    }
 +    if (size < sizeof(ncch) || ReadAt(fd, &ncch, sizeof(ncch), base) != sizeof(ncch) ||
 +        ncch.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H') || !ncch.no_crypto) {
 +        ncch = {};
@@ -600,7 +1086,7 @@ new file mode 100644
 +        if (at > file_size || size > file_size - at) {
 +            Throw(size > content_size ? PEEL_NOT_CIA : PEEL_TRUNCATED);
 +        }
-+        cia.contents.push_back({i, at});
++        cia.contents.push_back({i, at, NcchPlan{}});
 +        cia.bytes += size;
 +    }
 +    info.present_count = static_cast<u32>(cia.contents.size());
@@ -615,29 +1101,43 @@ new file mode 100644
 +        }
 +    }
 +
-+    // Both kinds of encryption are refused here, before anything is written
++    // Encrypted contents need the user's keys, in Azahar/sysdata beside the save data.
++    // Checked before anything is written: 5 for the title key, 6 for NCCH keys or a seed.
++    bool encrypted_contents = false;
 +    for (const Content& content : cia.contents) {
 +        if (static_cast<u16>(chunks[content.chunk].type) &
 +            FileSys::TMDContentTypeFlag::Encrypted) {
-+            Throw(PEEL_ENCRYPTED_TITLE_KEY);
++            encrypted_contents = true;
++            break;
 +        }
 +    }
-+    for (const Content& content : cia.contents) {
-+        NCCH_Header ncch;
-+        if (ReadAt(fd, &ncch, sizeof(ncch), content.offset) != sizeof(ncch)) {
-+            Throw(PEEL_TRUNCATED);
++    if (encrypted_contents) {
++        const auto key = ReadTitleKey(cia);
++        if (!key) {
++            Throw(PEEL_ENCRYPTED_TITLE_KEY);
 +        }
-+        if (ncch.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H')) {
-+            Throw(PEEL_UNSUPPORTED);
++        cia.title_key = key;
++        for (const Content& content : cia.contents) {
++            if ((static_cast<u16>(chunks[content.chunk].type) &
++                 FileSys::TMDContentTypeFlag::Encrypted) != 0 &&
++                static_cast<u64>(chunks[content.chunk].size) % 16 != 0) {
++                Throw(PEEL_NOT_CIA);
++            }
 +        }
-+        if (!ncch.no_crypto) {
-+            Throw(PEEL_ENCRYPTED_NCCH);
-+        }
++    }
++    for (Content& content : cia.contents) {
++        const auto& chunk = chunks[content.chunk];
++        const bool title_encrypted =
++            (static_cast<u16>(chunk.type) & FileSys::TMDContentTypeFlag::Encrypted) != 0;
++        const Block title_iv = ContentCtr(cia.tmd, content.chunk);
++        content.plan =
++            BuildNcchPlan(fd, content.offset, chunk.size, title_encrypted,
++                          title_encrypted ? &*cia.title_key : nullptr, title_iv);
 +    }
 +
 +    NCCH_Header ncch{};
 +    const Content& first = cia.contents.front();
-+    const auto smdh = ReadIcon(fd, first.offset, chunks[first.chunk].size, ncch);
++    const auto smdh = ReadIcon(fd, first.offset, chunks[first.chunk].size, ncch, &first.plan);
 +    PutText(info.product_code, ProductCode(ncch));
 +    if (smdh) {
 +        PutText(info.name, NameOf(*smdh, info.language));
@@ -880,8 +1380,10 @@ new file mode 100644
 +    }
 +    FileUtil::SetUserPath(user);
 +    // (Only the user directory follows a second SetUserPath)
-+    for (const auto& [path, name] : {std::pair{FileUtil::UserPath::SDMCDir, "sdmc/"},
-+                                     std::pair{FileUtil::UserPath::NANDDir, "nand/"}}) {
++    for (const auto& [path, name] :
++         {std::pair{FileUtil::UserPath::SDMCDir, "sdmc/"},
++          std::pair{FileUtil::UserPath::NANDDir, "nand/"},
++          std::pair{FileUtil::UserPath::SysDataDir, "sysdata/"}}) {
 +        if (FileUtil::GetUserPath(path) != user + name) {
 +            MakeDirs(user, user + name);
 +            FileUtil::UpdateUserPath(path, user + name);
@@ -947,10 +1449,25 @@ new file mode 100644
 +        }
 +    }
 +    std::vector<u8> buffer(BUFFER);
-+    // Reads a content, and hands it on; false if it is not what the TMD says
-+    const auto stream = [&](int fd, u64 offset, std::size_t chunk, auto&& sink) {
++    // Reads a content, optionally decrypting the CIA content and NCCH, and hands it on.
++    // Returns false if it is not what the TMD says. Installed files are already plain.
++    const auto stream = [&](int fd, u64 offset, std::size_t chunk_index, const NcchPlan* plan,
++                            bool transform, auto&& sink) {
++        const auto& chunk = chunks[chunk_index];
++        const bool title_encrypted =
++            transform && (static_cast<u16>(chunk.type) & FileSys::TMDContentTypeFlag::Encrypted);
++        std::unique_ptr<CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption> title_cbc;
++        if (title_encrypted) {
++            if (!cia.title_key) {
++                Throw(PEEL_ENCRYPTED_TITLE_KEY);
++            }
++            const Block iv = ContentCtr(cia.tmd, chunk_index);
++            title_cbc = std::make_unique<CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption>(
++                cia.title_key->data(), cia.title_key->size(), iv.data());
++        }
++        u64 position = 0;
 +        CryptoPP::SHA256 hash;
-+        for (u64 left = chunks[chunk].size; left != 0;) {
++        for (u64 left = chunk.size; left != 0;) {
 +            // (All of it is there only once it is committed)
 +            if (progress(std::min(done, total - 1), total)) {
 +                Throw(PEEL_CANCELLED);
@@ -959,15 +1476,29 @@ new file mode 100644
 +            if (ReadAt(fd, buffer.data(), size, offset) != size) {
 +                Throw(PEEL_TRUNCATED);
 +            }
++            if (title_cbc) {
++                title_cbc->ProcessData(buffer.data(), buffer.data(), size);
++            }
 +            hash.Update(buffer.data(), size);
++            if (transform) {
++                if (plan && plan->encrypted) {
++                    DecryptNcchRange(*plan, position, buffer.data(), size);
++                }
++                if (plan && position == 0 && size >= sizeof(NCCH_Header)) {
++                    NCCH_Header header = plan->header;
++                    header.no_crypto.Assign(1);
++                    std::memcpy(buffer.data(), &header, sizeof(header));
++                }
++            }
 +            sink(std::span<const u8>{buffer.data(), size});
 +            offset += size;
++            position += size;
 +            left -= size;
 +            done += size;
 +        }
 +        Digest digest;
 +        hash.Final(digest.data());
-+        return digest == chunks[chunk].hash;
++        return digest == chunk.hash;
 +    };
 +
 +    std::string carry_list;
@@ -977,7 +1508,8 @@ new file mode 100644
 +            if (file.value < 0) {
 +                Throw(PEEL_IO);
 +            }
-+            if (!stream(file.value, 0, kept.chunk, [](std::span<const u8>) {})) {
++            if (!stream(file.value, 0, kept.chunk, nullptr, false,
++                        [](std::span<const u8>) {})) {
 +                // Another version of it. Nothing is lost if the new version can do without
 +                if (cia.tmd.Required(kept.chunk)) {
 +                    Throw(PEEL_INCOMPLETE);
@@ -1013,7 +1545,7 @@ new file mode 100644
 +            ThrowWrite();
 +        }
 +        u64 unsynced = 0;
-+        const bool good = stream(cia.file.value, item.offset, item.chunk,
++        const bool good = stream(cia.file.value, item.offset, item.chunk, &item.plan, true,
 +                                 [&](std::span<const u8> data) {
 +                                     WriteAll(file.value, data.data(), data.size());
 +                                     unsynced += data.size();

@@ -180,7 +180,9 @@ In **Media**, enable **Allow recording** for this session and choose **Start rec
 
 ## CIA
 
-Only your own dumps are supported. Encrypted files cannot be installed. Put the `.cia` in `roms/3ds`, open **Install** and press **A** to review the file. Confirm to install a game, update or DLC. Use only content you have permission to use. Installation stops on a content hash mismatch. DLC requires a matching ticket. Installing updates or DLC can invalidate older save states.
+Only your own dumps are supported. Put the `.cia` in `roms/3ds`, open **Install** and press **A** to review the file. Confirm to install a game, update or DLC. Use only content you have permission to use. Installation stops on a content hash mismatch. DLC requires a matching ticket. Installing updates or DLC can invalidate older save states.
+
+Encrypted CIAs are decoded only when you supply the keys at runtime; Peel includes no keys. Put an Azahar-format `keys.txt` in `<save>/Azahar/sysdata/keys.txt` (for example `/data/peel/save/Azahar/sysdata/keys.txt`; the required entries are listed under [CIA integration](../test-device/LIBRARY-TOOLS.md#cia-integration)). Put an optional `seeddb.bin` for seed-encrypted NCCH in the same folder. Without the needed keys the review shows a missing-key message and installation stays blocked. With them, the package installs atomically like an unencrypted one, and keys are never copied into installed titles.
 
 **Remove installed content (0.1.7)** · In the library press **X → L** to reach Manage, then **X** for Installed content. Select the game, update or DLC and check its title ID, version, size and folder on the upper screen. Press **A** to review, then **X** to remove that item. **B** cancels. Removing a game leaves updates and DLC available here, even with an empty library. They can also affect cartridge dumps. Save files, save states and the original CIA stay on the card. Save in-game before changing installed content because old states may fail to load.
 

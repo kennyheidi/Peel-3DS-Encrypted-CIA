@@ -18,7 +18,7 @@ Header [peel_api.h](../include/peel_api.h) (C, also in the core at `src/citra_li
 - `<title id>` = 16 hex digits. `lang` = SMDH slot, default 1: 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 zh-Hans, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 zh-Hant. Falls back to English, Japanese, then any.
 - Exit code = status number below; 64 wrong usage, 65 core missing or too old. The last stderr line is always `reason <word>` (other stderr lines may come before it; with SIGKILL there is none).
 - SIGINT and SIGTERM cancel an install (rc 10). Before the commit nothing has changed; from the commit on they are ignored and the install ends with 0.
-- Environment: `PEEL_SAVE` = save directory (default: `/data/3ds-dev/save` if it exists, else `/data/peel/save`, the rule of manage.py). `PEEL_CORE` = other core file.
+- Environment: `PEEL_SAVE` = save directory (default: `/data/3ds-dev/save` if it exists, else `/data/peel/save`, the rule of manage.py). `PEEL_CORE` = other core file. Runtime decryption keys are read from `<PEEL_SAVE>/Azahar/sysdata/keys.txt`, with optional `<PEEL_SAVE>/Azahar/sysdata/seeddb.bin`; no keys are bundled.
 
 `manage.py` works unchanged: it reads `progress N` and needs rc 0.
 
@@ -46,9 +46,9 @@ Titles with `complete:false` (from another installer, or damaged) cannot be laun
 | 2 | io | reading failed |
 | 3 | not_cia | not a CIA, or header/TMD inconsistent |
 | 4 | truncated | shorter than the header says |
-| 5 | encrypted | title-key encryption (TMD flag) |
-| 6 | encrypted_ncch | NCCH encryption |
-| 7 | unsupported | system, TWL, download play, NAND title, contents that are no NCCH, DLC with gaps in its index |
+| 5 | encrypted | title-key encryption (TMD flag) without a usable title key |
+| 6 | encrypted_ncch | NCCH encryption without the required key(s) or seed |
+| 7 | unsupported | system, TWL, download play, NAND title, contents that are no NCCH, unknown NCCH version/key slot, malformed bounds, DLC with gaps in its index |
 | 8 | no_space | |
 | 9 | busy | a game runs, or another `peel-cia` |
 | 10 | cancelled | |
@@ -59,7 +59,7 @@ Titles with `complete:false` (from another installer, or damaged) cannot be laun
 | 15 | incomplete | required contents are neither in the file nor installed |
 | 16 | bad_argument | also: no session open |
 
-**5 and 6** are decided before anything is written. The Peel CIA installer accepts unencrypted content only. It does not decrypt it.
+**5 and 6** are decided before anything is written. Encrypted content is decoded only with keys the user supplies at runtime; Peel bundles no keys and copies none. `<save>/Azahar/sysdata/keys.txt` uses Azahar's `keys.txt` format with an `:AES` section. Title-key encryption needs `slot0x3DKeyX`, the ticket's `commonN`, and `generatorConstant`. NCCH encryption needs `generatorConstant`, `slot0x2CKeyX` for the primary key and the secondary slot's key (`slot0x2CKeyX`, `slot0x25KeyX`, `slot0x18KeyX` or `slot0x1BKeyX`); seed-encrypted NCCH also needs `seeddb.bin` in the same `Azahar/sysdata` directory. Fixed-key NCCH needs no user keys. If a required key is absent or unusable, title-key/TMD encryption returns 5 and NCCH encryption returns 6 before anything is written. With the right keys, install decrypts contents in memory while staging, verifies the TMD SHA-256 over the title-key-decrypted bytes, and writes decrypted NCCH files (`no_crypto` set) like an unencrypted install. The original CIA and user keys stay untouched; a wrong TMD hash still returns 11.
 
 **11** Content does not match the SHA-256 recorded in the TMD. Installation stops. The ABI requires flags = 0. Inspection alone cannot detect this error.
 
@@ -79,7 +79,7 @@ Sizes (aarch64): `peel_cia_info` 352, `peel_title` 344, `peel_metrics` 168, `pee
 
 ### What happens on the card
 
-1. Everything is copied to `sdmc/peel-stage/<tid>/content`, hashed on the way, each file synced, TMD last, directories synced.
+1. Everything is copied to `sdmc/peel-stage/<tid>/content`, hashed on the way, each file synced, TMD last, directories synced. For encrypted packages, contents are decoded in memory while staging and the staged files are the decrypted NCCH contents; no key files are copied.
 2. `content` is renamed to `content.peel-old`, the stage to `content`, the directory synced. This is the commit.
 3. Contents the file lacks but the TMD lists (partial DLC, a missing manual) are moved over from the old version if their hash fits the new TMD. The ticket is put into `nand/dbs/ticket.db`. The old version is deleted.
 

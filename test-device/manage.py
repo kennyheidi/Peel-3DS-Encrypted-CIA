@@ -205,9 +205,17 @@ REASONS = {*CIA_ERRORS.values(), "invalid", "empty", "install", "missing", "chan
 def describe(path, install=False, expected=""):
     tid, version, kind, needed, encrypted = package(path)
     free = shutil.disk_usage(ROOT).free
-    status = ("encrypted_tmd" if encrypted else "space" if free < needed+32*1024**2
-              else "missing" if not INSTALLER.is_file() or not os.access(INSTALLER, os.X_OK)
-              else "ready")
+    # An encrypted package may still be installable with the user's keys. Without a
+    # helper to ask, keep the old refusal; with one, inspect decides (5, 6 or ready).
+    helper = INSTALLER.is_file() and os.access(INSTALLER, os.X_OK)
+    if encrypted and not helper:
+        status = "encrypted_tmd"
+    elif not encrypted and free < needed+32*1024**2:
+        status = "space"
+    elif not helper:
+        status = "missing"
+    else:
+        status = "ready"
     if status == "ready":
         # Let the matching core check every NCCH, ticket and filesystem allocation.
         try:

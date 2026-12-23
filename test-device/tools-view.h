@@ -3,11 +3,11 @@
 static string ciaEncryptionHint(const Labels& words,const string& reason) {
     auto tr=[&](peel::Text s)->string{return s.get(words.lang);};
     if(reason=="encrypted_tmd")
-        return tr({"CIA metadata (TMD) marks content as encrypted.","CIA 패키지 정보(TMD)에 암호화 표시가 있습니다.","CIA 元数据 (TMD) 标记了加密内容。","CIA 中繼資料 (TMD) 標記了加密內容。"});
+        return tr({"Encrypted CIA. Keys go in Azahar/sysdata/keys.txt.","암호화된 CIA입니다. Azahar/sysdata/keys.txt에 키를 두세요.","加密 CIA。密钥请放入 Azahar/sysdata/keys.txt。","加密 CIA。金鑰請放入 Azahar/sysdata/keys.txt。"});
     if(reason=="encrypted_ncch")
-        return tr({"An internal content header (NCCH) indicates encryption.","내부 콘텐츠 헤더(NCCH)에 암호화 표시가 있습니다.","内部内容头 (NCCH) 标记为已加密。","內部內容標頭 (NCCH) 標記為已加密。"});
+        return tr({"Encrypted NCCH. Keys or seeddb.bin go in Azahar/sysdata.","암호화된 NCCH입니다. Azahar/sysdata에 키나 seeddb.bin을 두세요.","加密 NCCH。请在 Azahar/sysdata 放入密钥或 seeddb.bin。","加密 NCCH。請在 Azahar/sysdata 放入金鑰或 seeddb.bin。"});
     if(reason=="encrypted")
-        return tr({"Encrypted content is unsupported.","암호화된 파일은 지원하지 않습니다.","不支持加密内容。","不支援加密內容。"});
+        return tr({"Encrypted content. Keys go in Azahar/sysdata/keys.txt.","암호화된 콘텐츠입니다. Azahar/sysdata/keys.txt에 키를 두세요.","加密内容。密钥请放入 Azahar/sysdata/keys.txt。","加密內容。金鑰請放入 Azahar/sysdata/keys.txt。"});
     return string();
 }
 
@@ -640,7 +640,7 @@ void toolsView(const Labels& words,const Catalog& m) {
                 hint=tr({"Older version. Replace the newer installation?","더 오래된 버전입니다. 설치된 최신 버전을 교체할까요?","将替换较新版本。继续？","將取代較新版本。繼續？"});
             else if(allow && (t.kind=="dlc" || t.kind=="update")) hint=tr({"Old states may fail. Use in-game saves.","이전 상태는 호환되지 않을 수 있어요. 게임 내 저장을 사용하세요.","旧即时存档可能不兼容。请用游戏内存档。","舊即時存檔可能不相容。請使用遊戲內存檔。"});
             else if(allow) hint=tr({"Install or replace this title?","이 타이틀을 설치하거나 교체할까요?","安装或替换此内容？","安裝或替換此內容？"});
-            sub=tr({"Only your own dumps are supported. Encrypted files cannot be installed.","직접 덤프한 파일만 지원하며, 암호화된 파일은 설치되지 않습니다.","仅支持自行导出的文件，无法安装加密文件。","僅支援自行匯出的檔案，無法安裝加密檔案。"});
+            sub=tr({"Only your own dumps. Encrypted CIA needs keys in Azahar/sysdata.","직접 덤프한 파일만 지원합니다. 암호화된 CIA는 Azahar/sysdata의 키가 필요합니다.","仅支持自行导出的文件。加密 CIA 需要 Azahar/sysdata 中的密钥。","僅支援自行匯出的檔案。加密 CIA 需要 Azahar/sysdata 中的金鑰。"});
         } else {
             bool preset=LibraryTools::preset(m.prefs);
             option(0,preset?MARK_UNDO:MARK_SHIELD,preset?tr({"Undo compatibility preset","호환성 설정 복구","撤销兼容设置","復原相容設定"}):
