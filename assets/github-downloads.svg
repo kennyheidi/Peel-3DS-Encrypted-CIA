@@ -1,5 +1,5 @@
-<svg aria-label="GitHub Downloads: 0" xmlns="http://www.w3.org/2000/svg" width="143" height="20" role="img">
-  <title>GitHub Downloads: 0</title>
+<svg aria-label="GitHub Downloads: 3" xmlns="http://www.w3.org/2000/svg" width="143" height="20" role="img">
+  <title>GitHub Downloads: 3</title>
   <defs>
     <clipPath id="edges">
       <rect width="143" height="20" rx="3" />
@@ -11,6 +11,6 @@
   </g>
   <g font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle" fill="white">
     <text x="62.0" y="14">GitHub Downloads</text>
-    <text x="133.5" y="14">0</text>
+    <text x="133.5" y="14">3</text>
   </g>
 </svg>
